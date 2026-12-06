@@ -2,11 +2,15 @@
 
 闪电战（Blitzkrieg）`modobjects.xml` 数据库的现代化编辑器。界面按 Windows 资源管理器重做：地址栏面包屑、命令栏、左侧导航、详细列表、右侧详细信息窗格，支持多选、隔行选择、筛选、排序和全局撤销。
 
-当前版本：**2.0.60**。
+当前版本：**2.0.61**。
+
+## 2.0.61 Run 自动识别与多注册表
+
+打开游戏根目录 `Run` 时自动识别 `Run\data\data.pak` 根目录的 `objects.xml` 作为基础平台注册表，并同时打开 `Run\mods\*\Data` 下所有可用的 `modobjects.xml` 标签页。每个标签页有独立的文档、撤销/重做、筛选、排序和保存目标；标签栏右侧 `+` 可继续打开其它注册表。`Objects/modobjects.xml`、`Editor/modobjects.xml` 这类伪注册表不会作为基础平台候选。
 
 ## 2.0.60 基础平台兼容
 
-打开 `Run\mods\<Mod>\Data` 时，自动识别同一游戏根目录下的 `Run\data` 作为基础平台并一起索引。基础平台 pak 在数据源列表中带“（基础）”标记，参与路径存在/近似判断、`find_pak` 与“按 pak 内原始顺序”，但不会成为当前 mod 的 `modobjects.xml` 候选；基础平台自己的 `modobjects.xml` 需直接打开 `Run\data` 编辑。mod 同名资源优先于基础平台，普通 Data 目录行为不变。
+打开 `Run\mods\<Mod>\Data` 时，自动识别同一游戏根目录下的 `Run\data` 作为基础平台并一起索引。基础平台 pak 在数据源列表中带“（基础）”标记，参与路径存在/近似判断、`find_pak` 与“按 pak 内原始顺序”，但不会成为当前 mod 的 `modobjects.xml` 候选；基础平台自己的注册表需直接打开 `Run\data` 或 `Run`，编辑 `data.pak` 根目录的 `objects.xml`。mod 同名资源优先于基础平台，普通 Data 目录行为不变。
 
 ## 功能
 

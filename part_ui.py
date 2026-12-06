@@ -2776,12 +2776,12 @@ class ParityDialog(QDialog):
 class CandidateDialog(QDialog):
     def __init__(self, parent, candidates: list[tuple[str, str, int]]):
         super().__init__(parent)
-        self.setWindowTitle("选择要打开的 modobjects.xml")
+        self.setWindowTitle("选择要打开的注册表")
         self.setMinimumWidth(620)
         lay = QVBoxLayout(self)
         lay.setContentsMargins(20, 18, 20, 16)
         lay.setSpacing(10)
-        lay.addWidget(QLabel("多个 pak 中都含有 modobjects.xml，请选择一份：", self))
+        lay.addWidget(QLabel("多个 pak 中都含有注册表，请选择一份：", self))
         self.list = QListWidget(self)
         self.list.setMinimumHeight(px(240))
         for pak, member, size in candidates:
@@ -5290,10 +5290,12 @@ class LoadWorker(QThread):
     done = Signal(object)
     failed = Signal(str)
 
-    def __init__(self, folder: str, parent=None, base_folder: Optional[str] = None):
+    def __init__(self, folder: str, parent=None, base_folder: Optional[str] = None,
+                 base_mode: bool = False):
         super().__init__(parent)
         self.folder = folder
         self.base_folder = base_folder
+        self.base_mode = bool(base_mode)
         self._cancelled = False
 
     def cancel(self):
@@ -5301,7 +5303,7 @@ class LoadWorker(QThread):
 
     def run(self):
         try:
-            idx = PakIndex(self.folder, self.base_folder)
+            idx = PakIndex(self.folder, self.base_folder, self.base_mode)
             idx.load(lambda f, s: self.progress.emit(f, s), lambda: self._cancelled)
             self.done.emit(idx)
         except Exception as exc:  # noqa: BLE001
@@ -5633,6 +5635,29 @@ def _case_size_text(n: int) -> str:
     return str(n)
 
 
+class RegistrySession:
+    """主窗口中同时打开的一个注册表（objects.xml / modobjects.xml）。"""
+
+    def __init__(self, doc: Document, index: Optional[PakIndex],
+                 xml_path: str, base_dir: Optional[str], base_mode: bool,
+                 title: str):
+        self.doc = doc
+        self.index = index
+        self.xml_path = xml_path
+        self.base_dir = base_dir
+        self.base_mode = bool(base_mode)
+        self.title = title
+        self.state: Optional[dict] = None
+
+    def key(self) -> tuple:
+        if self.doc.pak_path and self.doc.member:
+            return ("pak", os.path.normcase(os.path.abspath(self.doc.pak_path)),
+                    self.doc.member.lower())
+        if self.xml_path:
+            return ("xml", os.path.normcase(os.path.abspath(self.xml_path)))
+        return ("doc", id(self.doc))
+
+
 class MainWindow(QMainWindow):
     loaded = Signal()
 
@@ -5670,6 +5695,16 @@ class MainWindow(QMainWindow):
 
         self.index: Optional[PakIndex] = None
         self._base_data_dir: Optional[str] = None
+        self._base_mode = False
+        self._sessions: list[RegistrySession] = []
+        self._active_session: Optional[RegistrySession] = None
+        self._tab_switching = False
+        self._pending_new_tab = False
+        self._pending_base_mode = False
+        self._pending_autoload_run: Optional[str] = None
+        self._run_queue: list[str] = []
+        self._run_queue_active = False
+        self._run_queue_total = 0
         self.doc: Optional[Document] = None
         self.current_xml_path = ""
         self.save_direct = str(settings.get("save_direct_to_source", "false")
@@ -5750,6 +5785,7 @@ class MainWindow(QMainWindow):
         self._restore_state()
         self._populate_recent()
         self._show_start()
+        self.loaded.connect(self._on_run_queue_loaded)
 
         if initial_dir and os.path.isdir(initial_dir):
             QTimer.singleShot(120, lambda: self.open_directory(initial_dir))
@@ -5799,7 +5835,7 @@ class MainWindow(QMainWindow):
         h.addSpacing(6)
         self.crumb = BreadcrumbBar(self.theme, addr)
         self.crumb.browseRequested.connect(self.pick_directory)
-        self.crumb.pathActivated.connect(lambda p: self.open_directory(p))
+        self.crumb.pathActivated.connect(lambda p: self.open_directory(p, record=False))
         h.addWidget(self.crumb, 1)
         h.addSpacing(8)
         self.search = QLineEdit(addr)
@@ -5822,6 +5858,39 @@ class MainWindow(QMainWindow):
         self.cmd_layout.setContentsMargins(8, 4, 10, 4)
         self.cmd_layout.setSpacing(1)
         outer.addWidget(self.cmd_bar)
+
+        # -- 注册表标签条 -------------------------------------------------
+        self.registry_strip = QWidget(root)
+        self.registry_strip.setObjectName("RegistryStrip")
+        rs = QHBoxLayout(self.registry_strip)
+        rs.setContentsMargins(8, 0, 8, 0)
+        rs.setSpacing(2)
+        self.registry_tabs = QTabBar(self.registry_strip)
+        self.registry_tabs.setObjectName("RegistryTabs")
+        self.registry_tabs.setExpanding(False)
+        self.registry_tabs.setMovable(True)
+        self.registry_tabs.setTabsClosable(True)
+        self.registry_tabs.setUsesScrollButtons(True)
+        self.registry_tabs.setDrawBase(False)
+        self.registry_tabs.setFixedHeight(px(32))
+        self.registry_tabs.currentChanged.connect(self._on_registry_tab_changed)
+        self.registry_tabs.tabCloseRequested.connect(self.close_registry_tab)
+        self.registry_tabs.tabMoved.connect(self._on_registry_tab_moved)
+        rs.addWidget(self.registry_tabs, 1)
+        self.btn_new_registry = QToolButton(self.registry_strip)
+        self.btn_new_registry.setObjectName("IconBtn")
+        self.btn_new_registry.setText("+")
+        self.btn_new_registry.setToolTip("打开另一个注册表")
+        self.btn_new_registry.setFixedSize(px(26), px(24))
+        self.btn_new_registry.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        menu = QMenu(self.btn_new_registry)
+        menu.addAction("打开 Data / Run 目录…", self.pick_directory)
+        menu.addAction("打开 XML 文件…", self.pick_xml)
+        menu.addAction("打开同游戏基础平台", self.open_base_platform)
+        self.btn_new_registry.setMenu(menu)
+        rs.addWidget(self.btn_new_registry)
+        self.registry_strip.hide()
+        outer.addWidget(self.registry_strip)
 
         # -- 主体 -----------------------------------------------------
         body = QWidget(root)
@@ -7463,6 +7532,10 @@ class MainWindow(QMainWindow):
             self.btn_save.setIcon(icon("save", self.theme["accent_text"], 15))
         if hasattr(self, "search"):
             self._search_act.setIcon(icon("search", self.theme["muted"], 15))
+        if hasattr(self, "registry_tabs"):
+            self.registry_tabs.setStyleSheet(
+                "QTabBar::tab:selected { color: %s; border-bottom: 2px solid %s; }"
+                % (self.theme["accent"], self.theme["accent"]))
         if hasattr(self, "crumb"):
             self.crumb.theme = self.theme
             self.crumb.btn_home.setIcon(icon("folder", self.theme["accent"], 18))
@@ -7766,7 +7839,7 @@ class MainWindow(QMainWindow):
         self.center_stack.setCurrentWidget(self.start_page)
         self.issues.hide()
         self.lbl_count.setText("未打开文档")
-        self.lbl_msg.setText("请选择 mod 的 Data 目录（Ctrl+O，自动包含基础平台）")
+        self.lbl_msg.setText("请选择 Run 或 Data 目录（Ctrl+O；Run 自动识别基础平台与 mod 注册表）")
         self.lbl_stats.setText("")
         if hasattr(self, "inspector"):
             self.inspector.show_items([], self.model, 0, "")
@@ -7793,7 +7866,7 @@ class MainWindow(QMainWindow):
     def pick_directory(self):
         from PySide6.QtWidgets import QFileDialog
         start = self.crumb._path or str(self.settings.get("last_dir", DEFAULT_DIR))
-        d = QFileDialog.getExistingDirectory(self, "选择包含 *.pak 的 Data 目录", start)
+        d = QFileDialog.getExistingDirectory(self, "选择 Run 或包含 *.pak 的 Data 目录", start)
         if d:
             self.open_directory(d)
 
@@ -7804,6 +7877,15 @@ class MainWindow(QMainWindow):
                                               "XML 文件 (*.xml);;所有文件 (*.*)")
         if path:
             self.open_xml_file(path)
+
+    def open_base_platform(self):
+        """从当前 mod/Data 或 Run/data 找到同级 Run\\data，并作为新标签打开。"""
+        current = self.crumb._path or (self.index.folder if self.index else "")
+        root = detect_platform_root(current) if current else None
+        if not root:
+            self.pick_directory()
+            return
+        self.open_directory(os.path.join(root, "data"), record=True)
 
     def pick_archive(self):
         start = self.crumb._path or str(self.settings.get("last_dir", DEFAULT_DIR))
@@ -7941,21 +8023,41 @@ class MainWindow(QMainWindow):
             parts.append("跳过 %d 条重复" % skipped)
         self._set_status("自动注册完成：%s；保存后写入 XML" % "，".join(parts))
 
-    def open_directory(self, folder: str, pick_pak: Optional[str] = None, record: bool = True):
+    def open_directory(self, folder: str, pick_pak: Optional[str] = None, record: bool = True,
+                       new_tab: Optional[bool] = None, from_run_queue: bool = False):
         folder = (folder or "").strip().strip('"')
         if not folder or not os.path.isdir(folder):
             QMessageBox.warning(self, "目录不存在", folder)
             return
-        if self.doc and self.doc.dirty:
+        raw_folder = os.path.abspath(folder)
+        run_root = None
+        if (os.path.basename(raw_folder).casefold() == "run"
+                and is_base_data_folder(os.path.join(raw_folder, "data"))):
+            run_root = raw_folder
+        if not from_run_queue:
+            self._run_queue.clear()
+            self._run_queue_active = False
+            self._run_queue_total = 0
+            self._pending_autoload_run = run_root
+        folder, base_mode = normalize_open_folder(folder)
+        if new_tab is None:
+            # 用户主动选目录/最近目录 => 新标签页；前进后退、面包屑导航 => 当前页替换。
+            new_tab = bool(self.doc) and bool(record)
+        new_tab = bool(new_tab and self.doc)
+        if not new_tab and self.doc and self.doc.dirty:
             if not self._confirm_discard():
                 return
         if record:
-            if self._hist_pos < 0 or self._history[self._hist_pos] != folder:
+            if not new_tab and (self._hist_pos < 0 or self._history[self._hist_pos] != folder):
                 self._history = self._history[:self._hist_pos + 1] + [folder]
                 self._hist_pos = len(self._history) - 1
         self._update_nav_buttons()
-        self.crumb.set_path(folder)
-        self._base_data_dir = detect_base_data_folder(folder)
+        self._pending_new_tab = new_tab
+        self._pending_base_mode = base_mode
+        if not new_tab:
+            self.crumb.set_path(folder)
+            self._base_data_dir = None if base_mode else detect_base_data_folder(folder)
+            self._base_mode = base_mode
         if self._archive_refresh_worker is not None and self._archive_refresh_worker.isRunning():
             self._archive_refresh_worker.cancel()
             self._archive_refresh_worker.wait(1500)
@@ -7968,7 +8070,8 @@ class MainWindow(QMainWindow):
         self._load_token += 1
         token = self._load_token
         self.overlay.show_message("正在读取 pak…", folder)
-        self._load_worker = LoadWorker(folder, self, self._base_data_dir)
+        base_folder = None if base_mode else detect_base_data_folder(folder)
+        self._load_worker = LoadWorker(folder, self, base_folder, base_mode)
         self._load_worker.progress.connect(
             lambda f, s: self.overlay.show_message("正在读取 pak…", s))
         self._load_worker.done.connect(lambda idx, t=token: self._on_index_ready(idx, pick_pak, t))
@@ -7997,7 +8100,7 @@ class MainWindow(QMainWindow):
             return
         parent = os.path.dirname(cur.rstrip("\\/"))
         if parent and parent != cur and os.path.isdir(parent):
-            self.open_directory(parent)
+            self.open_directory(parent, record=False)
         else:
             self._set_status("已经是顶层目录")
 
@@ -8082,16 +8185,26 @@ class MainWindow(QMainWindow):
         self.overlay.hide()
         self._set_status("加载失败")
         QMessageBox.critical(self, "加载失败", msg)
+        self._run_queue_step_done()
+
+    def _index_status_text(self, idx: PakIndex) -> str:
+        base_count = sum(1 for p in idx.paks if getattr(p, "role", "mod") == "base")
+        if getattr(idx, "base_mode", False):
+            return ("基础平台 · 已索引 %d 个 pak · %s 个条目"
+                    % (len(idx.paks), "{:,}".format(idx.total_entries)))
+        suffix = "（含基础平台 %d 个）" % base_count if base_count else ""
+        return ("已索引 %d 个 pak%s · %s 个条目"
+                % (len(idx.paks), suffix, "{:,}".format(idx.total_entries)))
 
     def _on_index_ready(self, idx: PakIndex, pick_pak: Optional[str], token: int):
         if token != self._load_token:
             return
         self.overlay.hide()
-        self.index = idx
-        base_count = sum(1 for p in idx.paks if getattr(p, "role", "mod") == "base")
-        suffix = "（含基础平台 %d 个）" % base_count if base_count else ""
-        self._set_status("已索引 %d 个 pak%s · %s 个条目"
-                         % (len(idx.paks), suffix, "{:,}".format(idx.total_entries)))
+        new_tab = bool(self._pending_new_tab)
+        if not new_tab:
+            self.index = idx
+            self._base_mode = bool(getattr(idx, "base_mode", False))
+        self._set_status(self._index_status_text(idx))
         if idx.warnings:
             self.lbl_stats.setText("；".join(idx.warnings[:2]))
         candidates = list(idx.modobjects)
@@ -8099,36 +8212,370 @@ class MainWindow(QMainWindow):
             candidates = [c for c in candidates
                           if os.path.normcase(c[0]) == os.path.normcase(pick_pak)] or candidates
         if not candidates:
-            self._set_status("没有找到 modobjects.xml")
-            QMessageBox.information(self, "没有找到 modobjects.xml",
-                                    "目录中扫描到 %d 个 pak，但都没有 modobjects.xml。\n\n"
-                                    "可以手动打开一个 XML 文件，或检查 mod 目录。" % len(idx.paks))
+            self._pending_new_tab = False
+            self._set_status("没有找到注册表")
+            QMessageBox.information(self, "没有找到注册表",
+                                    "目录中扫描到 %d 个 pak，但没有找到可编辑的注册表。\n\n"
+                                    "基础平台应为 data.pak 根目录的 objects.xml；"
+                                    "mod 应为 modobjects.xml。\n"
+                                    "也可以手动打开一个 XML 文件，或检查目录。" % len(idx.paks))
+            self._run_queue_step_done()
             return
         if len(candidates) > 1:
             dlg = CandidateDialog(self, candidates)
             if dlg.exec() != QDialog.DialogCode.Accepted:
+                self._pending_new_tab = False
+                self._run_queue_step_done()
                 return
             chosen = dlg.selected()
             if not chosen:
+                self._pending_new_tab = False
+                self._run_queue_step_done()
                 return
             pak, member = chosen
         else:
             pak, member = candidates[0][0], candidates[0][1]
-        self._load_from_pak(pak, member)
+        self._load_from_pak(pak, member, idx, new_tab)
+        self._maybe_queue_run_registries(idx)
 
-    def _load_from_pak(self, pak_path: str, member: str):
+    def _load_from_pak(self, pak_path: str, member: str,
+                       idx: Optional[PakIndex] = None, new_tab: bool = False):
+        index = idx or self.index
+        if index is None:
+            return
         try:
-            data = self.index.read_member(pak_path, member)
+            data = index.read_member(pak_path, member)
             text, enc = decode_xml_bytes_ex(data)
             doc = Document(text, os.path.basename(pak_path) + " :: " + member, pak_path, member,
                            encoding=enc)
         except Exception as exc:  # noqa: BLE001
-            QMessageBox.critical(self, "读取 modobjects.xml 失败", str(exc))
+            QMessageBox.critical(self, "读取注册表失败", str(exc))
             return
-        self.current_xml_path = ""
-        self._set_document(doc, self.index)
+        title = self._registry_title(doc, index)
+        self._pending_new_tab = False
+        self._open_document(doc, index, "", index.base_folder,
+                            bool(getattr(index, "base_mode", False)), title,
+                            new_tab=new_tab)
+
+    # -----------------------------------------------------------------
+    #  多注册表标签页
+    # -----------------------------------------------------------------
+    def _maybe_queue_run_registries(self, idx: PakIndex):
+        """从 Run 根目录打开时：基础平台 objects.xml + 所有 mod 注册表一起开。"""
+        root = self._pending_autoload_run
+        self._pending_autoload_run = None
+        if not root or not getattr(idx, "base_mode", False):
+            return
+        folders = []
+        for folder in discover_mod_data_folders(root):
+            if not self._folder_is_open(folder):
+                folders.append(folder)
+        self._run_queue = folders
+        self._run_queue_total = len(folders)
+        self._run_queue_active = False
+        if folders:
+            QTimer.singleShot(0, self._open_next_run_registry)
+
+    def _folder_is_open(self, folder: str) -> bool:
+        target = os.path.normcase(os.path.abspath(folder))
+        for s in self._sessions:
+            if s.index is not None and os.path.normcase(os.path.abspath(s.index.folder)) == target:
+                return True
+        return False
+
+    def _open_next_run_registry(self):
+        if self._run_queue_active:
+            return
+        if not self._run_queue:
+            self._finish_run_queue()
+            return
+        folder = self._run_queue.pop(0)
+        if self._folder_is_open(folder):
+            QTimer.singleShot(0, self._open_next_run_registry)
+            return
+        self._run_queue_active = True
+        self.open_directory(folder, record=True, from_run_queue=True)
+
+    def _finish_run_queue(self):
+        if self._run_queue_total:
+            self._set_status("已从 Run 打开基础平台和 %d 个 mod 注册表"
+                             % self._run_queue_total)
+            self._run_queue_total = 0
+
+    def _on_run_queue_loaded(self):
+        if not self._run_queue_active:
+            return
+        self._run_queue_active = False
+        if self._run_queue:
+            QTimer.singleShot(0, self._open_next_run_registry)
+        else:
+            QTimer.singleShot(0, self._finish_run_queue)
+
+    def _run_queue_step_done(self):
+        if not self._run_queue_active:
+            return
+        self._run_queue_active = False
+        QTimer.singleShot(0, self._open_next_run_registry)
+
+    def _registry_title(self, doc: Document, index: Optional[PakIndex]) -> str:
+        if doc.pak_path is None:
+            return os.path.basename(doc.label)
+        if index is not None and getattr(index, "base_mode", False):
+            return "基础平台 · objects.xml"
+        mod_name = ""
+        if index is not None:
+            parent = os.path.dirname(index.folder.rstrip("\\/"))
+            if os.path.basename(parent).casefold() == "mods":
+                mod_name = os.path.basename(index.folder)
+            elif os.path.basename(os.path.dirname(parent)).casefold() == "mods":
+                mod_name = os.path.basename(parent)
+        if not mod_name:
+            mod_name = os.path.basename(os.path.dirname(doc.pak_path))
+        return "%s · %s" % (mod_name, os.path.basename(doc.pak_path))
+
+    def _session_key(self, doc: Document, xml_path: str) -> tuple:
+        if doc.pak_path and doc.member:
+            return ("pak", os.path.normcase(os.path.abspath(doc.pak_path)),
+                    doc.member.lower())
+        if xml_path:
+            return ("xml", os.path.normcase(os.path.abspath(xml_path)))
+        return ("doc", id(doc))
+
+    def _add_session(self, doc: Document, index: Optional[PakIndex], xml_path: str,
+                     base_dir: Optional[str], base_mode: bool, title: str) -> RegistrySession:
+        s = RegistrySession(doc, index, xml_path, base_dir, base_mode, title)
+        self._sessions.append(s)
+        self.registry_tabs.blockSignals(True)
+        try:
+            tab_index = self.registry_tabs.addTab(title)
+        finally:
+            self.registry_tabs.blockSignals(False)
+        self.registry_tabs.setTabToolTip(tab_index, self._session_tooltip(s))
+        self.registry_strip.show()
+        self._activate_session(s, emit_loaded=True)
+        return s
+
+    def _session_tooltip(self, s: RegistrySession) -> str:
+        lines = [s.doc.label]
+        if s.doc.pak_path:
+            lines.append(s.doc.pak_path)
+        elif s.xml_path:
+            lines.append(s.xml_path)
+        if s.index is not None:
+            lines.append(s.index.folder)
+        return "\n".join(lines)
+
+    def _open_document(self, doc: Document, index: Optional[PakIndex], xml_path: str,
+                       base_dir: Optional[str], base_mode: bool, title: str,
+                       new_tab: bool = False):
+        key = self._session_key(doc, xml_path)
+        for s in self._sessions:
+            if s.key() == key:
+                self._activate_session(s)
+                self._set_status("该注册表已经打开：%s" % s.doc.label)
+                self._run_queue_step_done()
+                return
+        if new_tab or self.doc is None or self._active_session is None:
+            self._add_session(doc, index, xml_path, base_dir, base_mode, title)
+            return
+        # 当前标签页替换（前进/后退、目录导航、当前 pak 切换）
+        s = self._active_session
+        s.doc = doc
+        s.index = index
+        s.xml_path = xml_path
+        s.base_dir = base_dir
+        s.base_mode = bool(base_mode)
+        s.title = title
+        s.state = None
+        pos = self._sessions.index(s)
+        self.registry_tabs.setTabText(pos, title)
+        self.registry_tabs.setTabToolTip(pos, self._session_tooltip(s))
+        self.current_xml_path = xml_path
+        self._base_data_dir = base_dir
+        self._base_mode = bool(base_mode)
+        self.index = index
+        self._set_document(doc, index)
+
+    def _activate_session(self, s: RegistrySession, emit_loaded: bool = False):
+        if self._tab_switching or s is self._active_session:
+            return
+        self._tab_switching = True
+        try:
+            if self._active_session is not None:
+                self._capture_active_session()
+            self._active_session = s
+            try:
+                pos = self._sessions.index(s)
+            except ValueError:
+                return
+            if self.registry_tabs.currentIndex() != pos:
+                self.registry_tabs.setCurrentIndex(pos)
+            self._restore_session(s, emit_loaded=emit_loaded)
+        finally:
+            self._tab_switching = False
+        self._update_title()
+        self._update_actions()
+
+    def _on_registry_tab_changed(self, index: int):
+        if self._tab_switching:
+            return
+        if index < 0 or index >= len(self._sessions):
+            return
+        s = self._sessions[index]
+        if s is not self._active_session:
+            self._activate_session(s)
+
+    def _on_registry_tab_moved(self, from_index: int, to_index: int):
+        if from_index == to_index:
+            return
+        if 0 <= from_index < len(self._sessions) and 0 <= to_index < len(self._sessions):
+            s = self._sessions.pop(from_index)
+            self._sessions.insert(to_index, s)
+
+    def _capture_active_session(self):
+        s = self._active_session
+        if s is None or self.doc is None:
+            return
+        s.doc = self.doc
+        s.index = self.index
+        s.xml_path = self.current_xml_path
+        s.base_dir = self._base_data_dir
+        s.base_mode = bool(self._base_mode)
+        s.state = {
+            "view": self._view_state(),
+            "f_pak": self.f_pak,
+            "f_dir": self.f_dir,
+            "f_type": self.f_type,
+            "f_gt": self.f_gt,
+            "f_state": self.f_state,
+            "hidden_paks": set(self.hidden_paks),
+            "hidden_dirs": set(self.hidden_dirs),
+            "hidden_types": set(self.hidden_types),
+            "hidden_gts": set(self.hidden_gts),
+            "hidden_states": set(self.hidden_states),
+            "hide_dupes": bool(self.hide_dupes),
+            "dupes_only": bool(self.dupes_only),
+            "issue_only": bool(self.issue_only),
+            "issue_ids": set(self.issue_ids),
+            "issue_scope": self.issue_scope,
+            "search": self.search.text(),
+            "focus_dir": self.focus_dir,
+            "view_undo": list(self.view_undo_stack),
+            "view_redo": list(self.view_redo_stack),
+            "history": list(self._history),
+            "hist_pos": self._hist_pos,
+            "crumb": self.crumb._path,
+            "nav_scroll": self.nav.scroll.verticalScrollBar().value(),
+            "table_scroll": self.table.verticalScrollBar().value(),
+        }
+
+    def _restore_session(self, s: RegistrySession, emit_loaded: bool = False):
+        self.doc = s.doc
+        self.index = s.index
+        self.current_xml_path = s.xml_path
+        self._base_data_dir = s.base_dir
+        self._base_mode = bool(s.base_mode)
+        st = s.state or {}
+        crumb = st.get("crumb") or (s.index.folder if s.index else "")
+        if crumb:
+            self.crumb.set_path(crumb)
+        self._set_document(s.doc, s.index, emit_loaded=emit_loaded)
+        self.table.verticalScrollBar().setValue(0)
+        if not st:
+            self.search.clear()
+            if crumb:
+                self._history = [crumb]
+                self._hist_pos = 0
+            self.refresh_view(keep_selection=False)
+            self._update_nav_buttons()
+            return
+        self.f_pak = st.get("f_pak", "")
+        self.f_dir = st.get("f_dir", "")
+        self.f_type = st.get("f_type", "")
+        self.f_gt = st.get("f_gt", "")
+        self.f_state = st.get("f_state", "")
+        self.hidden_paks = set(st.get("hidden_paks") or ())
+        self.hidden_dirs = set(st.get("hidden_dirs") or ())
+        self.hidden_types = set(st.get("hidden_types") or ())
+        self.hidden_gts = set(st.get("hidden_gts") or ())
+        self.hidden_states = set(st.get("hidden_states") or ())
+        self.hide_dupes = bool(st.get("hide_dupes"))
+        self.dupes_only = bool(st.get("dupes_only"))
+        self.issue_only = bool(st.get("issue_only"))
+        self.issue_ids = set(st.get("issue_ids") or ())
+        self.issue_scope = st.get("issue_scope")
+        self.focus_dir = st.get("focus_dir")
+        self.search.setText(st.get("search", ""))
+        self.view_undo_stack = list(st.get("view_undo") or [])
+        self.view_redo_stack = list(st.get("view_redo") or [])
+        self._history = list(st.get("history") or [])
+        self._hist_pos = int(st.get("hist_pos", -1))
+        if hasattr(self, "issues"):
+            self.issues.set_solo_checked(self.issue_only)
+            self.issues.set_active_issue(self.issue_scope)
+        view_state = dict(st["view"])
+        # 标签/颜色是全局设置，切标签时不能被旧快照回滚；文件夹顺序各标签独立保留。
+        view_state["nav_notes"] = dict(self.nav_notes)
+        view_state["nav_note_colors"] = dict(self.nav_note_colors)
+        view_state["nav_colors"] = dict(self.nav_colors)
+        self._restore_view_state(view_state)
+        self.crumb.set_path(crumb)
+        self.nav.scroll.verticalScrollBar().setValue(int(st.get("nav_scroll", 0)))
+        self.table.verticalScrollBar().setValue(int(st.get("table_scroll", 0)))
+        self._update_nav_buttons()
+        self._update_title()
+        if self.index is not None:
+            self._set_status(self._index_status_text(self.index))
+
+    def close_registry_tab(self, index: int):
+        if index < 0 or index >= len(self._sessions) or self._tab_switching:
+            return
+        s = self._sessions[index]
+        if s is not self._active_session:
+            self._activate_session(s)
+        if s.doc.dirty:
+            if not self._confirm_discard():
+                return
+        self._tab_switching = True
+        try:
+            self.registry_tabs.removeTab(index)
+            self._sessions.remove(s)
+            if self._active_session is s:
+                self._active_session = None
+            if self._sessions:
+                nxt = min(index, len(self._sessions) - 1)
+                self.registry_tabs.setCurrentIndex(nxt)
+                target = self._sessions[nxt]
+                self._tab_switching = False
+                self._activate_session(target)
+            else:
+                self.doc = None
+                self.index = None
+                self.current_xml_path = ""
+                self._base_data_dir = None
+                self._base_mode = False
+                self.registry_strip.hide()
+                self.center_stack.setCurrentWidget(self.start_page)
+                self._update_title()
+                self._update_actions()
+        finally:
+            self._tab_switching = False
+
+    def _clear_sessions(self):
+        self._sessions.clear()
+        self._active_session = None
+        self.registry_tabs.blockSignals(True)
+        while self.registry_tabs.count():
+            self.registry_tabs.removeTab(0)
+        self.registry_tabs.blockSignals(False)
+        self.registry_strip.hide()
+
 
     def open_xml_file(self, path: str):
+        self._run_queue.clear()
+        self._run_queue_active = False
+        self._run_queue_total = 0
+        self._pending_autoload_run = None
         try:
             with open(path, "rb") as f:
                 text, enc = decode_xml_bytes_ex(f.read())
@@ -8136,29 +8583,53 @@ class MainWindow(QMainWindow):
         except Exception as exc:  # noqa: BLE001
             QMessageBox.critical(self, "打开失败", str(exc))
             return
-        self.current_xml_path = path
         folder = os.path.dirname(path)
-        self.crumb.set_path(folder)
-        self._base_data_dir = detect_base_data_folder(folder)
+        base_mode = is_base_data_folder(folder)
+        base_dir = None if base_mode else detect_base_data_folder(folder)
+        self._pending_new_tab = bool(self.doc)
+        self._pending_base_mode = base_mode
+        if self.doc is None:
+            self.current_xml_path = path
+            self.crumb.set_path(folder)
+            self._base_data_dir = base_dir
+            self._base_mode = base_mode
         if any(f.lower().endswith(".pak") for f in os.listdir(folder)):
             self.overlay.show_message("正在读取 pak…", folder)
             self._load_token += 1
             token = self._load_token
-            self._load_worker = LoadWorker(folder, self, self._base_data_dir)
+            self._load_worker = LoadWorker(folder, self, base_dir, base_mode)
             self._load_worker.progress.connect(
                 lambda f, s: self.overlay.show_message("正在读取 pak…", s))
-            self._load_worker.done.connect(lambda idx, t=token: self._finish_open_xml(doc, idx, t))
-            self._load_worker.failed.connect(lambda msg, t=token: self._finish_open_xml(doc, None, t))
+            self._load_worker.done.connect(lambda idx, t=token: self._finish_open_xml(doc, idx, t, path))
+            self._load_worker.failed.connect(lambda msg, t=token: self._finish_open_xml(doc, None, t, path))
             self._load_worker.start()
         else:
-            self._finish_open_xml(doc, None, self._load_token)
+            self._finish_open_xml(doc, None, self._load_token, path)
 
-    def _finish_open_xml(self, doc: Document, idx: Optional[PakIndex], token: int):
+    def _finish_open_xml(self, doc: Document, idx: Optional[PakIndex], token: int,
+                         path: str = ""):
         if token != self._load_token:
             return
         self.overlay.hide()
-        self.index = idx
-        self._set_document(doc, idx)
+        if idx is not None:
+            self.index = idx if not self._pending_new_tab else self.index
+        base_dir = None
+        base_mode = False
+        if idx is not None:
+            base_dir = idx.base_folder
+            base_mode = bool(getattr(idx, "base_mode", False))
+        elif path:
+            folder = os.path.dirname(path)
+            base_mode = is_base_data_folder(folder)
+            base_dir = None if base_mode else detect_base_data_folder(folder)
+        else:
+            base_dir = self._base_data_dir
+            base_mode = bool(self._base_mode)
+        new_tab = bool(self._pending_new_tab)
+        self._pending_new_tab = False
+        self._open_document(doc, idx, path, base_dir, base_mode,
+                            os.path.basename(path) if path else doc.label,
+                            new_tab=new_tab)
 
     def _view_doc_key(self, path: str = "") -> str:
         """用于记住“保存过当前顺序”的文档标识。"""
@@ -8197,7 +8668,8 @@ class MainWindow(QMainWindow):
         self.settings.set("archive_view_docs",
                           json.dumps(keys[-50:], ensure_ascii=False))
 
-    def _set_document(self, doc: Document, index: Optional[PakIndex]):
+    def _set_document(self, doc: Document, index: Optional[PakIndex],
+                      emit_loaded: bool = True):
         self.doc = doc
         doc.on_new_action = self._on_doc_new_action
         self.view_undo_stack.clear()
@@ -8243,7 +8715,8 @@ class MainWindow(QMainWindow):
         self._update_actions()
         self._update_nav_buttons()
         self._record_dir(self.crumb._path)
-        self.loaded.emit()
+        if emit_loaded:
+            self.loaded.emit()
 
     def _setup_completer(self):
         from PySide6.QtWidgets import QCompleter
@@ -9720,7 +10193,11 @@ class MainWindow(QMainWindow):
         folder = self.crumb._path or DEFAULT_DIR
         if self.doc and self.doc.pak_path:
             folder = os.path.dirname(folder.rstrip("\\/"))
-        return os.path.join(folder, "modobjects_edited.xml")
+        name = ("objects_edited.xml"
+                if self.doc is not None and self.doc.member
+                and self.doc.member.lower() == "objects.xml"
+                else "modobjects_edited.xml")
+        return os.path.join(folder, name)
 
     def save_xml(self, save_as: bool = False):
         if self.doc is None:
@@ -10056,7 +10533,7 @@ class MainWindow(QMainWindow):
             return True
         res = QMessageBox.question(
             self, "有未保存的修改",
-            "当前 modobjects.xml 有修改尚未保存。\n\n是否先保存？",
+            "当前注册表（%s）有修改尚未保存。\n\n是否先保存？" % self.doc.label,
             QMessageBox.StandardButton.Save | QMessageBox.StandardButton.Discard
             | QMessageBox.StandardButton.Cancel, QMessageBox.StandardButton.Save)
         if res == QMessageBox.StandardButton.Save:
@@ -10065,9 +10542,15 @@ class MainWindow(QMainWindow):
         return res == QMessageBox.StandardButton.Discard
 
     def closeEvent(self, event):
-        if not self._confirm_discard():
-            event.ignore()
-            return
+        # 多标签下逐个检查未保存的注册表，不能只检查当前标签。
+        for s in list(self._sessions):
+            if not s.doc.dirty:
+                continue
+            if s is not self._active_session:
+                self._activate_session(s)
+            if not self._confirm_discard():
+                event.ignore()
+                return
         # 先关掉所有内置 ZIP 窗口；否则主窗口关闭后它们仍存活，
         # 应用不会退出，任务管理器里就像“卡住”一样。
         for win in list(self._pak_windows):
@@ -10117,7 +10600,9 @@ def apply_palette(app: QApplication, t: dict[str, str]):
 def selftest(folder: str, out_path: Optional[str]) -> int:
     t0 = time.time()
     try:
-        idx = PakIndex(folder, detect_base_data_folder(folder))
+        folder, base_mode = normalize_open_folder(folder)
+        base_folder = None if base_mode else detect_base_data_folder(folder)
+        idx = PakIndex(folder, base_folder, base_mode)
         idx.load()
         cands = idx.modobjects
         doc = None
@@ -10129,6 +10614,10 @@ def selftest(folder: str, out_path: Optional[str]) -> int:
         report = {
             "folder": folder,
             "base_folder": idx.base_folder,
+            "base_mode": bool(idx.base_mode),
+            "registries": [{"role": r.role, "pak": os.path.basename(r.pak_path),
+                            "member": r.member, "size": r.size}
+                           for r in idx.registries],
             "paks": [{"name": p.name, "role": getattr(p, "role", "mod"),
                       "size": p.size, "entries": p.entries, "ok": p.readable}
                      for p in idx.paks],
@@ -10208,6 +10697,11 @@ def main(argv=None) -> int:
         win.resize(args.width, args.height)
 
         def after_load():
+            if (getattr(win, "_run_queue", None)
+                    or getattr(win, "_run_queue_active", False)
+                    or getattr(win, "_run_queue_total", 0)):
+                QTimer.singleShot(300, after_load)
+                return
             if args.query:
                 win.search.setText(args.query)
             if args.select == "all":
@@ -10237,3 +10731,4 @@ def main(argv=None) -> int:
 
 if __name__ == "__main__":
     sys.exit(main())
+
