@@ -8330,8 +8330,9 @@ class MainWindow(QMainWindow):
             elif os.path.basename(os.path.dirname(parent)).casefold() == "mods":
                 mod_name = os.path.basename(parent)
         if not mod_name:
-            mod_name = os.path.basename(os.path.dirname(doc.pak_path))
-        return "%s · %s" % (mod_name, os.path.basename(doc.pak_path))
+            mod_name = os.path.basename(os.path.dirname(index.folder.rstrip("\\/"))) if index else os.path.basename(os.path.dirname(doc.pak_path))
+        member = os.path.basename((doc.member or "").strip().replace("\\", "/")) or os.path.basename(doc.pak_path)
+        return "%s · %s" % (mod_name, member)
 
     def _session_key(self, doc: Document, xml_path: str) -> tuple:
         if doc.pak_path and doc.member:
