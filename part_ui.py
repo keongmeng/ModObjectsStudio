@@ -1185,7 +1185,7 @@ class BreadcrumbBar(QFrame):
         self.btn_home = QToolButton(self)
         self.btn_home.setObjectName("IconBtn")
         self.btn_home.setIcon(icon("folder", theme["accent"], 18))
-        self.btn_home.setToolTip("选择 Data 目录")
+        self.btn_home.setToolTip("选择 mod 的 Data 目录（自动包含 Run\\data 基础平台）")
         self.btn_home.clicked.connect(lambda: self.browseRequested.emit())
         lay.addWidget(self.btn_home)
         self.seg_host = QWidget(self)
@@ -2475,8 +2475,8 @@ class FolderCheckDialog(QDialog):
 
         if missing:
             missing_hint = QLabel(
-                "“未找到”表示当前 Data 目录的 pak 中没有对应资源："
-                "资源可能来自基础游戏或其它 mod，也可能是 path 写错。", self)
+                "“未找到”表示当前 Data 目录（以及自动识别的 Run\\data 基础平台）"
+                "的 pak 中没有对应资源：资源可能来自其它 mod，也可能是 path 写错。", self)
             missing_hint.setWordWrap(True)
             missing_hint.setStyleSheet("color:%s;font-size:%dpx" % (theme["warn"], px(12)))
             lay.addWidget(missing_hint)
@@ -5213,7 +5213,7 @@ class StartPage(QWidget):
         title.setObjectName("StartTitle")
         title.setAlignment(Qt.AlignmentFlag.AlignHCenter)
         cl.addWidget(title)
-        sub = QLabel("选择一个包含 *.pak 的 Data 目录开始", card)
+        sub = QLabel("选择 mod 的 Data 目录；会自动带上 Run\\data 基础平台", card)
         sub.setObjectName("StartSub")
         sub.setAlignment(Qt.AlignmentFlag.AlignHCenter)
         cl.addWidget(sub)
@@ -5290,9 +5290,10 @@ class LoadWorker(QThread):
     done = Signal(object)
     failed = Signal(str)
 
-    def __init__(self, folder: str, parent=None):
+    def __init__(self, folder: str, parent=None, base_folder: Optional[str] = None):
         super().__init__(parent)
         self.folder = folder
+        self.base_folder = base_folder
         self._cancelled = False
 
     def cancel(self):
@@ -5300,7 +5301,7 @@ class LoadWorker(QThread):
 
     def run(self):
         try:
-            idx = PakIndex(self.folder)
+            idx = PakIndex(self.folder, self.base_folder)
             idx.load(lambda f, s: self.progress.emit(f, s), lambda: self._cancelled)
             self.done.emit(idx)
         except Exception as exc:  # noqa: BLE001
@@ -5668,6 +5669,7 @@ class MainWindow(QMainWindow):
         UI_SCALE = min(2.0, max(0.5, UI_SCALE))
 
         self.index: Optional[PakIndex] = None
+        self._base_data_dir: Optional[str] = None
         self.doc: Optional[Document] = None
         self.current_xml_path = ""
         self.save_direct = str(settings.get("save_direct_to_source", "false")
@@ -6502,18 +6504,22 @@ class MainWindow(QMainWindow):
                                          and self.focus_dir is None))]
             for p in self.index.paks:
                 note = self._nav_node_note("pak", p.path)
-                label = self._nav_node_label("pak", p.path, p.name)
+                display_name = p.name + ("（基础）" if getattr(p, "role", "mod") == "base" else "")
+                label = self._nav_node_label("pak", p.path, display_name)
                 children = self._pak_children(p, doc)
                 self._nav_dir_values[p.path] = [
                     e.value for e in self._iter_nav_entries(children)]
+                tip = "%s%s\n单击只看此 pak；眼睛图标控制显示/隐藏；双击打开压缩包" % (
+                    p.path, ("（备注：%s）" % note) if note else "")
+                if getattr(p, "role", "mod") == "base":
+                    tip = "基础平台 pak\n" + tip
                 entries.append(NavEntry(
                     p.path, label, counts.get(p.path, 0), "archive", "dim",
-                    "%s%s\n单击只看此 pak；眼睛图标控制显示/隐藏；双击打开压缩包"
-                    % (p.path, ("（备注：%s）" % note) if note else ""),
+                    tip,
                     children=children,
                     tint=self._nav_node_tint("pak", p.path),
                     sort_label=p.name,
-                    base_label=p.name, note=note,
+                    base_label=display_name, note=note,
                     note_color=self._nav_note_color("pak", p.path),
                     visible=self._pak_visible(p.path)))
             # “全部”和 pak 列表保持索引/文件名顺序；排序菜单只作用于 pak 内文件夹。
@@ -7760,7 +7766,7 @@ class MainWindow(QMainWindow):
         self.center_stack.setCurrentWidget(self.start_page)
         self.issues.hide()
         self.lbl_count.setText("未打开文档")
-        self.lbl_msg.setText("请选择包含 *.pak 的 Data 目录（Ctrl+O）")
+        self.lbl_msg.setText("请选择 mod 的 Data 目录（Ctrl+O，自动包含基础平台）")
         self.lbl_stats.setText("")
         if hasattr(self, "inspector"):
             self.inspector.show_items([], self.model, 0, "")
@@ -7949,6 +7955,7 @@ class MainWindow(QMainWindow):
                 self._hist_pos = len(self._history) - 1
         self._update_nav_buttons()
         self.crumb.set_path(folder)
+        self._base_data_dir = detect_base_data_folder(folder)
         if self._archive_refresh_worker is not None and self._archive_refresh_worker.isRunning():
             self._archive_refresh_worker.cancel()
             self._archive_refresh_worker.wait(1500)
@@ -7961,7 +7968,7 @@ class MainWindow(QMainWindow):
         self._load_token += 1
         token = self._load_token
         self.overlay.show_message("正在读取 pak…", folder)
-        self._load_worker = LoadWorker(folder, self)
+        self._load_worker = LoadWorker(folder, self, self._base_data_dir)
         self._load_worker.progress.connect(
             lambda f, s: self.overlay.show_message("正在读取 pak…", s))
         self._load_worker.done.connect(lambda idx, t=token: self._on_index_ready(idx, pick_pak, t))
@@ -8006,7 +8013,11 @@ class MainWindow(QMainWindow):
         if not folder:
             return
         try:
-            if os.path.normcase(os.path.dirname(path)) != os.path.normcase(folder):
+            path_dir = os.path.normcase(os.path.dirname(path))
+            allowed = {os.path.normcase(folder)}
+            if self._base_data_dir:
+                allowed.add(os.path.normcase(self._base_data_dir))
+            if path_dir not in allowed:
                 return
         except Exception:
             return
@@ -8033,7 +8044,7 @@ class MainWindow(QMainWindow):
         self._archive_refresh_paths.clear()
         self._archive_refresh_token += 1
         token = self._archive_refresh_token
-        worker = LoadWorker(folder, self)
+        worker = LoadWorker(folder, self, self._base_data_dir)
         self._archive_refresh_worker = worker
         worker.progress.connect(lambda _f, _s: None)
         worker.done.connect(lambda idx, t=token: self._on_archive_refreshed(idx, t))
@@ -8054,8 +8065,10 @@ class MainWindow(QMainWindow):
         self._populate_nav()
         self.refresh_view(keep_selection=True)
         self.validate(quiet=True)
-        self._set_status("数据源已刷新 · %d 个 pak · %s 个条目"
-                         % (len(idx.paks), "{:,}".format(idx.total_entries)))
+        base_count = sum(1 for p in idx.paks if getattr(p, "role", "mod") == "base")
+        suffix = "（含基础平台 %d 个）" % base_count if base_count else ""
+        self._set_status("数据源已刷新 · %d 个 pak%s · %s 个条目"
+                         % (len(idx.paks), suffix, "{:,}".format(idx.total_entries)))
 
     def _on_archive_refresh_failed(self, message: str, token: int):
         if token != self._archive_refresh_token:
@@ -8075,7 +8088,10 @@ class MainWindow(QMainWindow):
             return
         self.overlay.hide()
         self.index = idx
-        self._set_status("已索引 %d 个 pak · %s 个条目" % (len(idx.paks), "{:,}".format(idx.total_entries)))
+        base_count = sum(1 for p in idx.paks if getattr(p, "role", "mod") == "base")
+        suffix = "（含基础平台 %d 个）" % base_count if base_count else ""
+        self._set_status("已索引 %d 个 pak%s · %s 个条目"
+                         % (len(idx.paks), suffix, "{:,}".format(idx.total_entries)))
         if idx.warnings:
             self.lbl_stats.setText("；".join(idx.warnings[:2]))
         candidates = list(idx.modobjects)
@@ -8123,11 +8139,12 @@ class MainWindow(QMainWindow):
         self.current_xml_path = path
         folder = os.path.dirname(path)
         self.crumb.set_path(folder)
+        self._base_data_dir = detect_base_data_folder(folder)
         if any(f.lower().endswith(".pak") for f in os.listdir(folder)):
             self.overlay.show_message("正在读取 pak…", folder)
             self._load_token += 1
             token = self._load_token
-            self._load_worker = LoadWorker(folder, self)
+            self._load_worker = LoadWorker(folder, self, self._base_data_dir)
             self._load_worker.progress.connect(
                 lambda f, s: self.overlay.show_message("正在读取 pak…", s))
             self._load_worker.done.connect(lambda idx, t=token: self._finish_open_xml(doc, idx, t))
@@ -10100,7 +10117,7 @@ def apply_palette(app: QApplication, t: dict[str, str]):
 def selftest(folder: str, out_path: Optional[str]) -> int:
     t0 = time.time()
     try:
-        idx = PakIndex(folder)
+        idx = PakIndex(folder, detect_base_data_folder(folder))
         idx.load()
         cands = idx.modobjects
         doc = None
@@ -10111,7 +10128,9 @@ def selftest(folder: str, out_path: Optional[str]) -> int:
             doc.recheck(idx)
         report = {
             "folder": folder,
-            "paks": [{"name": p.name, "size": p.size, "entries": p.entries, "ok": p.readable}
+            "base_folder": idx.base_folder,
+            "paks": [{"name": p.name, "role": getattr(p, "role", "mod"),
+                      "size": p.size, "entries": p.entries, "ok": p.readable}
                      for p in idx.paks],
             "indexed_entries": idx.total_entries,
             "names": len(idx.names),
@@ -10141,7 +10160,14 @@ def selftest(folder: str, out_path: Optional[str]) -> int:
         print(text)
         return 0
     except Exception as exc:  # noqa: BLE001
-        print("SELFTEST FAILED: %s\n%s" % (exc, traceback.format_exc()))
+        detail = "SELFTEST FAILED: %s\n%s" % (exc, traceback.format_exc())
+        print(detail)
+        if out_path:
+            try:
+                with open(out_path + ".err", "w", encoding="utf-8") as f:
+                    f.write(detail)
+            except OSError:
+                pass
         return 1
 
 
