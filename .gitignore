@@ -1,0 +1,11 @@
+.venv/
+.venv38/
+build/
+dist/
+dist_win7/
+__pycache__/
+*.py[cod]
+*.log
+*.bak-*
+tmp_save_*/
+tmp_save_win7_*/
